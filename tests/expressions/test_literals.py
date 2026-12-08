@@ -23,10 +23,13 @@ from decimal import Decimal
 from typing import (
     Any,
     assert_type,
+    cast,
 )
 
 import pytest
+from pydantic_core import PydanticSerializationError
 
+from pyiceberg.expressions import EqualTo
 from pyiceberg.expressions.literals import (
     BinaryLiteral,
     BooleanLiteral,
@@ -1127,9 +1130,62 @@ def test_to_json() -> None:
     assert literal(bytes([0x01, 0x02, 0x03])).model_dump_json() == '"010203"'
     assert literal(Decimal("19.25")).model_dump_json() == '"19.25"'
     assert literal(datetime.date.fromisoformat("2022-03-28")).model_dump_json() == '"2022-03-28"'
+    assert literal(datetime.time(22, 31, 8, 123456)).model_dump_json() == '"22:31:08.123456"'
+    assert literal(datetime.datetime.fromisoformat("1970-11-22T00:00:00")).model_dump_json() == '"1970-11-22T00:00:00"'
     assert (
-        literal(datetime.datetime.fromisoformat("1970-11-22T00:00:00.000000+00:00")).model_dump_json() == '"1970-11-22T00:00:00"'
+        literal(datetime.datetime.fromisoformat("1970-11-22T00:00:00.000000+00:00")).model_dump_json()
+        == '"1970-11-22T00:00:00+00:00"'
     )
+
+
+@pytest.mark.parametrize(
+    "micros, expected",
+    [
+        (36_930_123_456, '"10:15:30.123456"'),
+        (81_068_123_456, '"22:31:08.123456"'),
+        (0, '"00:00:00"'),
+    ],
+)
+def test_time_literal_json_is_iso8601(micros: int, expected: str) -> None:
+    """JSON single-value serialization writes time as an ISO-8601 string, not microseconds."""
+    assert TimeLiteral(micros).model_dump_json() == expected
+
+
+def test_time_literal_json_rejects_values_outside_a_day() -> None:
+    """A time outside 00:00:00..23:59:59.999999 cannot be written as ISO-8601."""
+    for micros in (-1, 86_400_000_000):
+        with pytest.raises(PydanticSerializationError, match="hour must be in 0..23"):
+            TimeLiteral(micros).model_dump_json()
+
+
+def test_timestamptz_literal_json_includes_utc_offset() -> None:
+    """A timestamptz literal stays distinct from timestamp and writes the +00:00 offset."""
+    tz_lit = literal("2007-12-03T10:15:30.123456+00:00").to(TimestamptzType())
+    assert type(tz_lit).__name__ == "TimestamptzLiteral"
+    assert tz_lit.model_dump_json() == '"2007-12-03T10:15:30.123456+00:00"'
+    assert EqualTo("ts", tz_lit).model_dump_json() == '{"term":"ts","type":"eq","value":"2007-12-03T10:15:30.123456+00:00"}'
+
+    shifted = literal("2017-08-18T14:21:01.919234-07:00").to(TimestamptzType())
+    assert shifted.model_dump_json() == '"2017-08-18T21:21:01.919234+00:00"'
+
+    aware = literal(datetime.datetime.fromisoformat("2007-12-03T10:15:30.123456+00:00"))
+    assert type(aware).__name__ == "TimestamptzLiteral"
+    assert aware.model_dump_json() == '"2007-12-03T10:15:30.123456+00:00"'
+
+    from_long = literal(tz_lit.value).to(TimestamptzType())
+    assert type(from_long).__name__ == "TimestamptzLiteral"
+    assert from_long.model_dump_json() == '"2007-12-03T10:15:30.123456+00:00"'
+
+    naive = literal("2007-12-03T10:15:30.123456").to(TimestampType())
+    assert type(naive).__name__ == "TimestampLiteral"
+    assert naive.model_dump_json() == '"2007-12-03T10:15:30.123456"'
+    assert naive.to(TimestamptzType()).model_dump_json() == '"2007-12-03T10:15:30.123456+00:00"'
+    assert tz_lit.to(TimestampType()).model_dump_json() == '"2007-12-03T10:15:30.123456"'
+    stepped = tz_lit.increment()
+    assert type(stepped).__name__ == "TimestamptzLiteral"
+    # .to() is a singledispatchmethod, so mypy keeps the pre-conversion value type.
+    assert cast(int, stepped.value) == cast(int, tz_lit.value) + 1
+    assert tz_lit.to(DateType()) == literal("2007-12-03").to(DateType())
 
 
 #   __  __      ___
