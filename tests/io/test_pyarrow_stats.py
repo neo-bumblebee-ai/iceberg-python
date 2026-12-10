@@ -28,6 +28,7 @@ from datetime import (
     timezone,
 )
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import (
     Any,
@@ -49,6 +50,8 @@ from pyiceberg.expressions.visitors import _InclusiveMetricsEvaluator
 from pyiceberg.io.pyarrow import (
     MetricModeTypes,
     MetricsMode,
+    ParquetFormatModel,
+    PyArrowFileIO,
     PyArrowStatisticsCollector,
     compute_statistics_plan,
     data_file_statistics_from_parquet_metadata,
@@ -57,6 +60,7 @@ from pyiceberg.io.pyarrow import (
     schema_to_pyarrow,
 )
 from pyiceberg.manifest import DataFile, FileFormat
+from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema, pre_order_visit
 from pyiceberg.table.metadata import (
     TableMetadata,
@@ -64,13 +68,17 @@ from pyiceberg.table.metadata import (
     TableMetadataV1,
     TableMetadataV2,
 )
+from pyiceberg.table.sorting import SortField, SortOrder
+from pyiceberg.transforms import BucketTransform, IdentityTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
     BooleanType,
     FloatType,
     IntegerType,
+    LongType,
     NestedField,
     StringType,
+    StructType,
 )
 from pyiceberg.utils.datetime import date_to_days, datetime_to_micros, time_to_micros
 
@@ -857,6 +865,105 @@ def test_read_missing_statistics() -> None:
     assert datafile.upper_bounds[string_col_idx].decode() == "zzzzzzzzzzzzzzz{"
     assert len(datafile.null_value_counts) == 1
     assert datafile.null_value_counts[string_col_idx] == 1
+
+
+def test_sort_and_partition_columns_keep_bounds() -> None:
+    """Sort columns keep truncate(16) bounds, and order-preserving partition columns are collected in full."""
+    schema = Schema(
+        NestedField(1, "name", StringType(), required=False),
+        NestedField(2, "id", LongType(), required=False),
+        NestedField(3, "note", StringType(), required=False),
+    )
+    none = {"write.metadata.metrics.default": "none"}
+    truncated = MetricsMode(MetricModeTypes.TRUNCATE, 16)
+    full = MetricsMode(MetricModeTypes.FULL)
+    no_metrics = MetricsMode(MetricModeTypes.NONE)
+    sort_name = SortOrder(SortField(1, IdentityTransform()))
+    identity_name = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "name"))
+
+    cases: list[tuple[dict[str, str], SortOrder | None, PartitionSpec | None, dict[str, MetricsMode]]] = [
+        (none, sort_name, None, {"name": truncated, "id": no_metrics, "note": no_metrics}),
+        (none, SortOrder(SortField(2, IdentityTransform())), None, {"name": no_metrics, "id": full, "note": no_metrics}),
+        (none, SortOrder(SortField(1, BucketTransform(4))), None, {"name": no_metrics, "id": no_metrics, "note": no_metrics}),
+        (
+            {**none, "write.metadata.metrics.column.name": "none"},
+            sort_name,
+            None,
+            {"name": no_metrics, "id": no_metrics, "note": no_metrics},
+        ),
+        ({}, None, identity_name, {"name": full, "id": full, "note": truncated}),
+        (none, None, identity_name, {"name": full, "id": no_metrics, "note": no_metrics}),
+        (
+            {"write.metadata.metrics.column.name": "none"},
+            None,
+            identity_name,
+            {"name": full, "id": full, "note": truncated},
+        ),
+        (
+            {},
+            None,
+            PartitionSpec(PartitionField(1, 1000, BucketTransform(4), "name_bucket")),
+            {"name": truncated, "id": full, "note": truncated},
+        ),
+    ]
+    for properties, sort_order, spec, expected in cases:
+        plan = compute_statistics_plan(schema, properties, sort_order=sort_order, spec=spec)
+        actual = {column.column_name: column.mode for column in plan.values()}
+        assert actual == expected, properties
+
+
+def test_nested_identity_partition_column_is_collected_in_full() -> None:
+    schema = Schema(NestedField(1, "s", StructType(NestedField(2, "name", StringType(), required=False)), required=False))
+    spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "s_name"))
+    plan = compute_statistics_plan(schema, {}, spec=spec)
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+
+
+def test_identity_partition_string_bounds_are_not_truncated(tmp_path: Path) -> None:
+    """A string longer than 16 bytes keeps its full bounds when it is an identity partition column."""
+    schema = Schema(
+        NestedField(1, "name", StringType(), required=False),
+        NestedField(2, "id", LongType(), required=False),
+    )
+    value = "a" * 22
+    arrow_schema = schema_to_pyarrow(schema, include_field_ids=True)
+    file_path = str(tmp_path / "part.parquet")
+    writer = ParquetFormatModel().create_writer(
+        PyArrowFileIO().new_output(file_path),
+        schema,
+        {},
+        spec=PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "name")),
+    )
+    writer.write(pa.table({"name": [value], "id": [1]}, schema=arrow_schema))
+    statistics = writer.close()
+
+    assert statistics.to_serialized_dict()["lower_bounds"][1] == value.encode()
+    assert statistics.to_serialized_dict()["upper_bounds"][1] == value.encode()
+
+
+def test_append_keeps_full_bounds_for_an_identity_partition_string(tmp_path: Path) -> None:
+    """The write path passes the partition spec, so an appended file is not truncated to 16 bytes."""
+    from pyiceberg.catalog.memory import InMemoryCatalog
+
+    catalog = InMemoryCatalog("c", warehouse=f"file://{tmp_path}")
+    catalog.create_namespace("ns")
+    schema = Schema(
+        NestedField(1, "name", StringType(), required=False),
+        NestedField(2, "id", LongType(), required=False),
+    )
+    table = catalog.create_table(
+        "ns.t",
+        schema=schema,
+        partition_spec=PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "name")),
+    )
+    value = "b" * 22
+    table.append(pa.table({"name": [value], "id": [1]}, schema=schema.as_arrow()))
+
+    data_file = next(iter(table.scan().plan_files())).file
+    assert data_file.lower_bounds is not None
+    assert data_file.upper_bounds is not None
+    assert data_file.lower_bounds[1] == value.encode()
+    assert data_file.upper_bounds[1] == value.encode()
 
 
 # This is commented out for now because write_to_dataset drops the partition
