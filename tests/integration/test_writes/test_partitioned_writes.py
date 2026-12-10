@@ -442,12 +442,8 @@ def test_dynamic_partition_overwrite_unpartitioned_evolve_to_identity_transform(
     # finally it appends with new data.
     expected_operations = ["append", "append", "delete", "overwrite", "append"]
 
-    # For a long string, the lower bound and upper bound  is truncated
-    # e.g. aaaaaaaaaaaaaaaaaaaaaa has lower bound of aaaaaaaaaaaaaaaa and upper bound of aaaaaaaaaaaaaaab
-    # this makes strict metric evaluator determine the file evaluate as ROWS_MIGHT_NOT_MATCH
-    # this further causes the partitioned data file to be overwritten rather than deleted
-    if part_col == "string_long":
-        expected_operations = ["append", "append", "overwrite", "append"]
+    # Identity partition columns store full bounds, including strings longer than 16 bytes,
+    # so the strict metrics evaluator can delete the matching file instead of rewriting it.
     assert tbl.inspect.snapshots().to_pydict()["operation"] == expected_operations
 
 

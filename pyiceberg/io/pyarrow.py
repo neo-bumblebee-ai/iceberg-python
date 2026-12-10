@@ -202,6 +202,7 @@ from pyiceberg.utils.truncate import truncate_upper_bound_binary_string, truncat
 
 if TYPE_CHECKING:
     from pyiceberg.table import FileScanTask, WriteTask
+    from pyiceberg.table.sorting import SortOrder
 
 logger = logging.getLogger(__name__)
 
@@ -2646,6 +2647,24 @@ DEFAULT_TRUNCATION_LENGTH = 16
 TRUNCATION_EXPR = r"^truncate\((\d+)\)$"
 
 
+def _metrics_mode_for_type(primitive: PrimitiveType, mode: MetricsMode) -> MetricsMode:
+    """Store full bounds when the type cannot be truncated."""
+    if mode.type == MetricModeTypes.TRUNCATE and not isinstance(primitive, (StringType, BinaryType)):
+        return MetricsMode(MetricModeTypes.FULL)
+    return mode
+
+
+def _order_preserving_source_names(schema: Schema, fields: Iterable[Any]) -> set[str]:
+    """Return columns whose transform preserves order, skipping fields the schema no longer has."""
+    names: set[str] = set()
+    for field in fields:
+        if not field.transform.preserves_order:
+            continue
+        if (name := schema.find_column_name(field.source_id)) is not None:
+            names.add(name)
+    return names
+
+
 class MetricModeTypes(Enum):
     TRUNCATE = "truncate"
     NONE = "none"
@@ -2693,8 +2712,16 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
     _schema: Schema
     _properties: dict[str, str]
     _default_mode: str
+    _sort_columns: set[str]
+    _partition_columns: set[str]
 
-    def __init__(self, schema: Schema, properties: dict[str, str]):
+    def __init__(
+        self,
+        schema: Schema,
+        properties: dict[str, str],
+        sort_order: SortOrder | None = None,
+        spec: PartitionSpec | None = None,
+    ):
         from pyiceberg.table import TableProperties
 
         self._schema = schema
@@ -2702,6 +2729,11 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         self._default_mode = self._properties.get(
             TableProperties.DEFAULT_WRITE_METRICS_MODE, TableProperties.DEFAULT_WRITE_METRICS_MODE_DEFAULT
         )
+        # Java MetricsConfig promotes these after the default mode is assigned.
+        # Sort columns are raised to truncate(16) when they would otherwise store no bounds.
+        # Order-preserving partition columns are forced to full so partition pruning sees real bounds.
+        self._sort_columns = _order_preserving_source_names(schema, sort_order.fields) if sort_order is not None else set()
+        self._partition_columns = _order_preserving_source_names(schema, spec.fields) if spec is not None else set()
 
     def schema(
         self, schema: Schema, struct_result: Callable[[], builtins.list[StatisticsCollector]]
@@ -2746,20 +2778,28 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
 
         metrics_mode = match_metrics_mode(self._default_mode)
 
-        col_mode = self._properties.get(f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{column_name}")
-        if col_mode:
-            metrics_mode = match_metrics_mode(col_mode)
+        column_override = self._properties.get(f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{column_name}")
+        if column_override:
+            metrics_mode = match_metrics_mode(column_override)
 
-        if (
-            not (isinstance(primitive, StringType) or isinstance(primitive, BinaryType))
-            and metrics_mode.type == MetricModeTypes.TRUNCATE
-        ):
-            metrics_mode = MetricsMode(MetricModeTypes.FULL)
+        metrics_mode = _metrics_mode_for_type(primitive, metrics_mode)
 
-        is_nested = column_name.find(".") >= 0
-
-        if is_nested and metrics_mode.type in [MetricModeTypes.TRUNCATE, MetricModeTypes.FULL]:
+        # Nested fields stay counts-only until a sort or partition promotion below asks for bounds.
+        if column_name.find(".") >= 0 and metrics_mode.type in (MetricModeTypes.TRUNCATE, MetricModeTypes.FULL):
             metrics_mode = MetricsMode(MetricModeTypes.COUNTS)
+
+        # A per-column override wins over the sort promotion, matching MetricsConfig.sortColumnModes
+        # then configuredColumnModes. None and counts do not store bounds, so raise those to truncate(16).
+        if (
+            not column_override
+            and column_name in self._sort_columns
+            and metrics_mode.type in (MetricModeTypes.NONE, MetricModeTypes.COUNTS)
+        ):
+            metrics_mode = _metrics_mode_for_type(primitive, MetricsMode(MetricModeTypes.TRUNCATE, DEFAULT_TRUNCATION_LENGTH))
+
+        # Partition promotion is applied last and overrides a column setting, matching partitionColumnModes.
+        if column_name in self._partition_columns:
+            metrics_mode = MetricsMode(MetricModeTypes.FULL)
 
         return [StatisticsCollector(field_id=self._field_id, iceberg_type=primitive, mode=metrics_mode, column_name=column_name)]
 
@@ -2767,6 +2807,8 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
 def compute_statistics_plan(
     schema: Schema,
     table_properties: dict[str, str],
+    sort_order: SortOrder | None = None,
+    spec: PartitionSpec | None = None,
 ) -> dict[int, StatisticsCollector]:
     """
     Compute the statistics plan for all columns.
@@ -2774,15 +2816,20 @@ def compute_statistics_plan(
     The resulting list is assumed to have the same length and same order as the columns in the pyarrow table.
     This allows the list to map from the column index to the Iceberg column ID.
     For each element, the desired metrics collection that was provided by the user in the configuration
-    is computed and then adjusted according to the data type of the column. For nested columns the minimum
-    and maximum values are not computed. And truncation is only applied to text of binary strings.
+    is computed and then adjusted according to the data type of the column. Nested columns do not store
+    bounds unless a sort or partition promotion asks for them. Truncation is only applied to text or binary strings.
+
+    Sort columns whose mode would be ``none`` or ``counts`` are raised to ``truncate(16)``. Source columns of
+    partition fields that preserve order are forced to ``full``. Both follow Java's ``MetricsConfig``.
 
     Args:
         table_properties (from pyiceberg.table.metadata.TableMetadata): The Iceberg table metadata properties.
             They are required to compute the mapping of column position to iceberg schema type id. It's also
             used to set the mode for column metrics collection
+        sort_order: The table sort order. Columns that preserve order are promoted when they would store no bounds.
+        spec: The table partition spec. Order-preserving source columns are collected in full.
     """
-    stats_cols = pre_order_visit(schema, PyArrowStatisticsCollector(schema, table_properties))
+    stats_cols = pre_order_visit(schema, PyArrowStatisticsCollector(schema, table_properties, sort_order, spec))
     result: dict[int, StatisticsCollector] = {}
     for stats_col in stats_cols:
         result[stats_col.field_id] = stats_col
@@ -3149,6 +3196,8 @@ class ParquetFormatWriter(FileFormatWriter):
         file_schema: Schema,
         properties: Properties,
         key_metadata: StandardKeyMetadata | None = None,
+        sort_order: SortOrder | None = None,
+        spec: PartitionSpec | None = None,
     ) -> None:
         self._output_file = output_file
         self._file_schema = file_schema
@@ -3156,7 +3205,7 @@ class ParquetFormatWriter(FileFormatWriter):
         self._fos: OutputStream | None = None
         self._parquet_writer_kwargs = _get_parquet_writer_kwargs(properties)
         self._parquet_writer_kwargs["encryption_properties"] = _parquet_encryption_properties(key_metadata)
-        self._stats_columns = compute_statistics_plan(file_schema, properties)
+        self._stats_columns = compute_statistics_plan(file_schema, properties, sort_order, spec)
         self._nan_value_counts: dict[int, int] = {}
         self._row_group_size = property_as_int(
             properties=properties,
@@ -3214,8 +3263,10 @@ class ParquetFormatModel(FileFormatModel):
         file_schema: Schema,
         properties: Properties,
         key_metadata: StandardKeyMetadata | None = None,
+        sort_order: SortOrder | None = None,
+        spec: PartitionSpec | None = None,
     ) -> ParquetFormatWriter:
-        return ParquetFormatWriter(output_file, file_schema, properties, key_metadata)
+        return ParquetFormatWriter(output_file, file_schema, properties, key_metadata, sort_order, spec)
 
     def add_field_metadata(self, field: NestedField, metadata: dict[bytes, bytes], include_field_ids: bool) -> None:
         if include_field_ids:
@@ -3263,7 +3314,14 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
         )
         fo = io.new_output(file_path)
         key_metadata = _new_data_file_key_metadata(table_metadata)
-        writer = format_model.create_writer(fo, file_schema, table_metadata.properties, key_metadata=key_metadata)
+        writer = format_model.create_writer(
+            fo,
+            file_schema,
+            table_metadata.properties,
+            key_metadata=key_metadata,
+            sort_order=table_metadata.sort_order(),
+            spec=table_metadata.spec(),
+        )
         with writer:
             writer.write(arrow_table)
         statistics = writer.result()
@@ -3439,7 +3497,9 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     schema = table_metadata.schema()
     file_schema = _check_pyarrow_schema_compatible(schema, arrow_schema, format_version=table_metadata.format_version)
 
-    stats_columns = compute_statistics_plan(schema, table_metadata.properties)
+    stats_columns = compute_statistics_plan(
+        schema, table_metadata.properties, sort_order=table_metadata.sort_order(), spec=table_metadata.spec()
+    )
     parquet_column_mapping = _file_parquet_path_to_id_mapping(parquet_metadata, file_schema)
     if additional_paths := sorted(path for path, field_id in parquet_column_mapping.items() if field_id not in stats_columns):
         raise ValueError(
