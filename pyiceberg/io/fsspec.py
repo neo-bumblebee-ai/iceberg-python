@@ -24,6 +24,7 @@ import os
 import threading
 from collections.abc import Callable
 from functools import lru_cache
+from types import TracebackType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -50,6 +51,8 @@ from pyiceberg.io import (
     ADLS_CONNECTION_STRING,
     ADLS_CREDENTIAL,
     ADLS_SAS_TOKEN,
+    ADLS_SHARED_KEY_ACCOUNT_KEY,
+    ADLS_SHARED_KEY_ACCOUNT_NAME,
     ADLS_TENANT_ID,
     ADLS_TOKEN,
     AWS_ACCESS_KEY_ID,
@@ -97,6 +100,7 @@ from pyiceberg.io import (
     OutputFile,
     OutputStream,
     _is_local_path,
+    _resolve_s3_properties,
 )
 from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
@@ -284,7 +288,7 @@ def _s3(properties: Properties) -> AbstractFileSystem:
     if sse_kms_key_id := properties.get(S3_SSE_KMS_KEY_ID):
         s3_additional_kwargs["SSEKMSKeyId"] = sse_kms_key_id
 
-    s3_fs_kwargs = {
+    s3_fs_kwargs: dict[str, Any] = {
         "anon": anon,
         "client_kwargs": client_kwargs,
         "config_kwargs": config_kwargs,
@@ -343,7 +347,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     from azure.core.credentials import AccessToken
     from azure.core.credentials_async import AsyncTokenCredential
 
-    account_name = properties.get(ADLS_ACCOUNT_NAME)
+    account_name = get_first_property_value(properties, ADLS_ACCOUNT_NAME, ADLS_SHARED_KEY_ACCOUNT_NAME)
     sas_token = properties.get(ADLS_SAS_TOKEN)
 
     for key, per_account_sas_token in {
@@ -371,6 +375,17 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
             expires_on = int(time.time()) + self._DEFAULT_EXPIRY_SECONDS
             return AccessToken(self._token, expires_on)
 
+        async def close(self) -> None:
+            pass
+
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None = None,
+            exc_value: BaseException | None = None,
+            traceback: TracebackType | None = None,
+        ) -> None:
+            pass
+
     if token := properties.get(ADLS_TOKEN):
         credential = StaticTokenCredential(token)
     else:
@@ -382,18 +397,19 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     if properties.get(ADLS_ANON) not in (None, ""):
         adls_anon = property_as_bool(properties, ADLS_ANON, False)
 
-    return AzureBlobFileSystem(
-        connection_string=properties.get(ADLS_CONNECTION_STRING),
-        credential=credential,
-        account_name=account_name,
-        account_key=properties.get(ADLS_ACCOUNT_KEY),
-        sas_token=sas_token,
-        tenant_id=properties.get(ADLS_TENANT_ID),
-        client_id=properties.get(ADLS_CLIENT_ID),
-        client_secret=properties.get(ADLS_CLIENT_SECRET),
-        account_host=properties.get(ADLS_ACCOUNT_HOST),
-        anon=adls_anon,
-    )
+    azure_kwargs: dict[str, Any] = {
+        "connection_string": properties.get(ADLS_CONNECTION_STRING),
+        "credential": credential,
+        "account_name": account_name,
+        "account_key": get_first_property_value(properties, ADLS_ACCOUNT_KEY, ADLS_SHARED_KEY_ACCOUNT_KEY),
+        "sas_token": sas_token,
+        "tenant_id": properties.get(ADLS_TENANT_ID),
+        "client_id": properties.get(ADLS_CLIENT_ID),
+        "client_secret": properties.get(ADLS_CLIENT_SECRET),
+        "account_host": properties.get(ADLS_ACCOUNT_HOST),
+        "anon": adls_anon,
+    }
+    return AzureBlobFileSystem(**azure_kwargs)
 
 
 def _hf(properties: Properties) -> AbstractFileSystem:
@@ -533,7 +549,7 @@ class FsspecFileIO(FileIO):
 
     def __init__(self, properties: Properties):
         self._scheme_to_fs: dict[str, Callable[..., AbstractFileSystem]] = dict(SCHEME_TO_FS)
-        super().__init__(properties=properties)
+        super().__init__(properties=_resolve_s3_properties(properties))
 
     def _init_transient(self) -> None:
         super()._init_transient()
